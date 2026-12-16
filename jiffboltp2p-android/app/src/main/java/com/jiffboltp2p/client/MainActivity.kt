@@ -230,6 +230,23 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     },
+                    onConnectCandidates = { hosts, port, pin ->
+                        lifecycleScope.launch {
+                            val primary = hosts.firstOrNull() ?: return@launch
+                            connectionStatus = "Connecting to $primary..."
+                            val connectedIp = socketClient.connectToAny(hosts, port, pin)
+                            if (connectedIp != null) {
+                                activeHost = connectedIp
+                                activePort = port
+                                prefs.edit().putString("pc_host", connectedIp).putInt("pc_port", port).apply()
+                                isConnectedState = true
+                                connectionStatus = "Connected to ${socketClient.peerDeviceName}"
+                            } else {
+                                isConnectedState = false
+                                connectionStatus = "Failed to connect to $primary"
+                            }
+                        }
+                    },
                     onDisconnect = {
                         lifecycleScope.launch {
                             socketClient.disconnect()

@@ -1,9 +1,10 @@
-﻿package com.jiffboltp2p.client.data
+package com.jiffboltp2p.client.data
 
 import androidx.annotation.OptIn
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
@@ -12,24 +13,40 @@ class QRCodeScannerAnalyzer(
     private val onQRCodeScanned: (String) -> Unit
 ) : ImageAnalysis.Analyzer {
 
-    private val scanner = BarcodeScanning.getClient()
-    private var isScanning = true
+    private val options = BarcodeScannerOptions.Builder()
+        .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+        .build()
+
+    private val scanner = BarcodeScanning.getClient(options)
+
+    @Volatile
+    private var lastScanTimeMs: Long = 0L
+
+    @Volatile
+    private var lastScannedRaw: String = ""
+
+    @Volatile
+    private var isPaused: Boolean = false
 
     @OptIn(ExperimentalGetImage::class)
     override fun analyze(imageProxy: ImageProxy) {
         val mediaImage = imageProxy.image
-        if (mediaImage != null && isScanning) {
+        if (mediaImage != null && !isPaused) {
             val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
             scanner.process(image)
                 .addOnSuccessListener { barcodes ->
+                    val now = System.currentTimeMillis()
                     for (barcode in barcodes) {
-                        if (barcode.valueType == Barcode.TYPE_TEXT || barcode.valueType == Barcode.TYPE_UNKNOWN) {
-                            val raw = barcode.rawValue
-                            if (!raw.isNullOrBlank()) {
-                                isScanning = false
+                        val raw = barcode.rawValue
+                        if (!raw.isNullOrBlank()) {
+                            // Debounce identical QR scans for 2.5s so failed attempts auto-retry seamlessly
+                            if (raw != lastScannedRaw || (now - lastScanTimeMs) > 2500L) {
+                                lastScannedRaw = raw
+                                lastScanTimeMs = now
+                                isPaused = true
                                 onQRCodeScanned(raw)
-                                break
                             }
+                            break
                         }
                     }
                 }
@@ -42,7 +59,13 @@ class QRCodeScannerAnalyzer(
     }
 
     fun resumeScanning() {
-        isScanning = true
+        isPaused = false
+    }
+
+    fun resetDebounce() {
+        lastScannedRaw = ""
+        lastScanTimeMs = 0L
+        isPaused = false
     }
 }
 

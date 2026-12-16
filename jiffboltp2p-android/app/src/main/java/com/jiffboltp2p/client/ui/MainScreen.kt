@@ -66,25 +66,46 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 
-fun getLocalWifiIp(): String {
+fun getAllLocalLanIps(): List<String> {
+    val candidates = mutableListOf<Pair<Int, String>>()
     try {
-        val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+        val interfaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return listOf("127.0.0.1")
         while (interfaces.hasMoreElements()) {
             val intf = interfaces.nextElement()
+            if (!intf.isUp || intf.isLoopback) continue
+            val name = intf.name.lowercase()
+            // Skip cellular, VPN, and dummy interfaces so mobile data / VPN never masks Wi-Fi or Hotspot IP
+            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") ||
+                name.startsWith("wwan") || name.startsWith("clat") || name.startsWith("tun") ||
+                name.startsWith("tap") || name.startsWith("ppp") || name.startsWith("wg") ||
+                name.startsWith("dummy") || name.startsWith("lo")) {
+                continue
+            }
             val addrs = intf.inetAddresses
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
-                if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress && addr is java.net.Inet4Address) {
                     val ip = addr.hostAddress ?: ""
-                    if (ip.isNotEmpty() && !ip.startsWith("127.")) {
-                        return ip
+                    if (ip.isEmpty() || ip.startsWith("127.") || ip.startsWith("169.254.")) continue
+                    var score = 100
+                    if (name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("softap")) {
+                        score -= 50
+                    } else if (name.startsWith("eth") || name.startsWith("rndis")) {
+                        score -= 40
                     }
+                    if (ip.startsWith("192.168.")) score -= 20
+                    else if (ip.startsWith("172.")) score -= 10
+                    else if (ip.startsWith("10.")) score -= 5
+                    candidates.add(score to ip)
                 }
             }
         }
     } catch (_: Exception) {}
-    return "127.0.0.1"
+    val sorted = candidates.sortedBy { it.first }.map { it.second }.distinct()
+    return sorted.ifEmpty { listOf("127.0.0.1") }
 }
+
+fun getLocalWifiIp(): String = getAllLocalLanIps().first()
 
 fun openDownloadsFolder(context: Context) {
     val jiffDir = File(
@@ -190,6 +211,9 @@ fun MainScreen(
     onAcceptAllOffers: (String) -> Unit = {},
     onRejectOffer: (String) -> Unit,
     onConnect: (String, Int, String) -> Unit,
+    onConnectCandidates: (List<String>, Int, String) -> Unit = { hosts, port, pin ->
+        hosts.firstOrNull()?.let { onConnect(it, port, pin) }
+    },
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -518,6 +542,68 @@ fun MainScreen(
             when (selectedTab) {
                 0 -> {
                     // TAB 1: Scan QR (CameraX + ML Kit)
+                    var qrStatusHint by remember { mutableStateOf("Point camera at desktop or peer QR (tap to focus)") }
+                    val qrAnalyzer = remember {
+                        QRCodeScannerAnalyzer { qrRaw ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            try {
+                                val json = JSONObject(qrRaw)
+                                val candidates = mutableListOf<String>()
+                                val ipsArr = json.optJSONArray("ips")
+                                if (ipsArr != null) {
+                                    for (i in 0 until ipsArr.length()) {
+                                        val cand = ipsArr.optString(i, "").trim()
+                                        if (cand.isNotEmpty() && cand !in candidates) candidates.add(cand)
+                                    }
+                                }
+                                val primaryIp = json.optString("ip", "").trim()
+                                if (primaryIp.isNotEmpty() && primaryIp !in candidates) {
+                                    candidates.add(0, primaryIp)
+                                }
+                                val port = json.optInt("port", 58241)
+                                val pin = json.optString("pin", "")
+                                if (candidates.isNotEmpty()) {
+                                    qrStatusHint = "QR detected — connecting to ${candidates.first()}..."
+                                    onConnectCandidates(candidates, port, pin)
+                                } else {
+                                    qrStatusHint = "Invalid QR — no IP found"
+                                }
+                            } catch (_: Exception) {
+                                val parts = qrRaw.trim().split(":")
+                                val ip = parts.firstOrNull()?.trim() ?: ""
+                                if (ip.isNotEmpty() && ip.count { it == '.' } == 3) {
+                                    val port = parts.getOrNull(1)?.toIntOrNull() ?: 58241
+                                    qrStatusHint = "QR detected — connecting to $ip..."
+                                    onConnectCandidates(listOf(ip), port, "")
+                                } else {
+                                    qrStatusHint = "Unrecognized QR code — point at JiffBoltP2P QR"
+                                }
+                            }
+                        }
+                    }
+
+                    // Automatically resume scanning if connection fails or doesn't complete within 3s
+                    LaunchedEffect(connectionStatus, isConnected) {
+                        if (!isConnected && (connectionStatus.startsWith("Failed") || connectionStatus == "Disconnected")) {
+                            qrStatusHint = "Connection failed — point at QR to retry"
+                            delay(1200L)
+                            qrAnalyzer.resumeScanning()
+                        } else if (!isConnected && qrStatusHint.startsWith("Invalid") || qrStatusHint.startsWith("Unrecognized")) {
+                            delay(1500L)
+                            qrAnalyzer.resumeScanning()
+                            qrStatusHint = "Point camera at desktop or peer QR (tap to focus)"
+                        }
+                    }
+
+                    DisposableEffect(Unit) {
+                        qrAnalyzer.resetDebounce()
+                        onDispose {
+                            try {
+                                ProcessCameraProvider.getInstance(context).get().unbindAll()
+                            } catch (_: Exception) {}
+                        }
+                    }
+
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -541,35 +627,26 @@ fun MainScreen(
                                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                                 .build()
 
-                                            val analyzer = QRCodeScannerAnalyzer { qrRaw ->
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                try {
-                                                    val json = JSONObject(qrRaw)
-                                                    val ip = json.optString("ip", "")
-                                                    val port = json.optInt("port", 58241)
-                                                    val pin = json.optString("pin", "")
-                                                    if (ip.isNotEmpty()) {
-                                                        onConnect(ip, port, pin)
-                                                    }
-                                                } catch (_: Exception) {
-                                                    val parts = qrRaw.trim().split(":")
-                                                    if (parts.isNotEmpty()) {
-                                                        val ip = parts[0]
-                                                        val port = parts.getOrNull(1)?.toIntOrNull() ?: 58241
-                                                        onConnect(ip, port, "")
-                                                    }
-                                                }
-                                            }
-                                            imageAnalysis.setAnalyzer(ContextCompat.getMainExecutor(ctx), analyzer)
+                                            imageAnalysis.setAnalyzer(ContextCompat.getMainExecutor(ctx), qrAnalyzer)
 
                                             try {
                                                 cameraProvider.unbindAll()
-                                                cameraProvider.bindToLifecycle(
+                                                val camera = cameraProvider.bindToLifecycle(
                                                     lifecycleOwner,
                                                     CameraSelector.DEFAULT_BACK_CAMERA,
                                                     preview,
                                                     imageAnalysis
                                                 )
+                                                // Tap-to-focus for close-up laptop screen QR scanning
+                                                previewView.setOnTouchListener { v, event ->
+                                                    if (event.action == android.view.MotionEvent.ACTION_UP) {
+                                                        val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                                                        val action = androidx.camera.core.FocusMeteringAction.Builder(point).build()
+                                                        camera.cameraControl.startFocusAndMetering(action)
+                                                        v.performClick()
+                                                    }
+                                                    true
+                                                }
                                             } catch (e: Exception) {
                                                 e.printStackTrace()
                                             }
@@ -587,14 +664,15 @@ fun MainScreen(
                                         .border(2.dp, BrandAccent, RoundedCornerShape(8.dp))
                                 )
                                 Text(
-                                    text = "Point camera at desktop or peer QR code",
+                                    text = qrStatusHint,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = Color.White,
+                                    textAlign = TextAlign.Center,
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
-                                        .padding(bottom = 12.dp)
-                                        .background(CarbonBase.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .padding(horizontal = 12.dp, vertical = 12.dp)
+                                        .background(CarbonBase.copy(alpha = 0.78f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
                                 )
                             } else {
                                 Column(
@@ -632,11 +710,19 @@ fun MainScreen(
 
                 1 -> {
                     // TAB 2: Show My QR
-                    val phoneIp = remember { getLocalWifiIp() }
+                    var phoneIps by remember { mutableStateOf(getAllLocalLanIps()) }
+                    LaunchedEffect(Unit) {
+                        while (true) {
+                            phoneIps = getAllLocalLanIps()
+                            delay(2000L)
+                        }
+                    }
+                    val phoneIp = phoneIps.firstOrNull() ?: "127.0.0.1"
                     val phonePort = 58242
-                    val qrBitmap = remember(phoneIp) {
+                    val qrBitmap = remember(phoneIps) {
                         val payload = JSONObject().apply {
                             put("ip", phoneIp)
+                            put("ips", org.json.JSONArray(phoneIps))
                             put("port", phonePort)
                             put("device", Build.MODEL)
                         }.toString()

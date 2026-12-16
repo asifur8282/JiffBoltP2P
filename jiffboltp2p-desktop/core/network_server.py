@@ -25,19 +25,56 @@ from .crypto import (
     decrypt_gcm
 )
 
-def get_lan_ip() -> str:
-    """Detect active local network IP address."""
-    try:
+def get_all_lan_ips() -> list[str]:
+    """Detect all active local network IPv4 addresses (Wi-Fi, Hotspot, Ethernet), primary route first."""
+    ips: list[str] = []
+
+    def _add(ip: str) -> None:
+        if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip != "0.0.0.0":
+            if ip not in ips:
+                ips.append(ip)
+
+    # 1. Primary default-route interface
+    for probe in (("8.8.8.8", 80), ("192.168.43.1", 80), ("192.168.137.1", 80), ("10.0.0.1", 80)):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("8.8.8.8", 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
-    except Exception:
         try:
-            return socket.gethostbyname(socket.gethostname())
+            s.connect(probe)
+            _add(s.getsockname()[0])
         except Exception:
-            return "127.0.0.1"
+            pass
+        finally:
+            s.close()
+
+    # 2. All local hostname IPv4 addresses across adapters (Wi-Fi, Hotspot, Ethernet, etc.)
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(info[4][0])
+    except Exception:
+        pass
+
+    # Prefer private LAN subnets (192.168.x, 10.x, 172.16-31.x) ahead of virtual/other ranges, keeping primary first
+    if len(ips) > 1:
+        primary = ips[0]
+        rest = ips[1:]
+        def _rank(ip: str) -> int:
+            if ip.startswith("192.168."):
+                return 0
+            if ip.startswith("10."):
+                return 1
+            if ip.startswith("172."):
+                parts = ip.split(".")
+                if len(parts) > 1 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+                    return 2
+            return 3
+        rest.sort(key=_rank)
+        ips = [primary] + rest
+
+    return ips if ips else ["127.0.0.1"]
+
+
+def get_lan_ip() -> str:
+    """Detect primary active local network IP address."""
+    return get_all_lan_ips()[0]
 
 logger = logging.getLogger("JiffBoltP2P.Server")
 

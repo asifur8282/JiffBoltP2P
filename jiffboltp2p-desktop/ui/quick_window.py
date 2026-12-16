@@ -35,7 +35,7 @@ import ctypes
 from ctypes import wintypes
 from PIL import Image, ImageTk, ImageGrab
 from typing import Optional, Callable, List, Any
-from core.network_server import get_lan_ip
+from core.network_server import get_lan_ip, get_all_lan_ips
 
 # Win32 Drag-Drop hooks
 WM_DROPFILES = 0x0233
@@ -154,6 +154,10 @@ class QuickWindow:
         self.event_queue = queue.Queue()
         self.has_empty_placeholder = False
         self.qr_photo = None
+        self.qr_lbl: Optional[tk.Label] = None
+        self.local_ip_lbl: Optional[tk.Label] = None
+        self._last_lan_ips: List[str] = []
+        self._net_check_counter: int = 0
         self.canvas: Optional[tk.Canvas] = None
         self.offer_timer_labels: dict = {}
         self.offer_progress_bars: dict = {}
@@ -196,9 +200,23 @@ class QuickWindow:
 
         self.root = tk.Tk()
         self.root.title("JiffBoltP2P [Desktop Daemon]")
-        self.root.geometry("460x700")
-        self.root.minsize(460, 480)
+        self.root.geometry("520x740")
+        self.root.minsize(500, 520)
         self.root.configure(bg=COLOR_SURFACE_0)
+
+        # Set Windows AppUserModelID and window/taskbar icon
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JiffBoltP2P.Desktop.Daemon")
+            except Exception:
+                pass
+        try:
+            base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            ico_path = os.path.join(base_dir, "assets", "app_icon.ico")
+            if os.path.exists(ico_path):
+                self.root.iconbitmap(default=ico_path)
+        except Exception:
+            pass
 
         # Style configurations for ttk
         style = ttk.Style()
@@ -294,7 +312,9 @@ class QuickWindow:
         self._render_status()
 
         # 2. Pairing & Connection Card (Always visible on startup)
-        lan_ip = get_lan_ip()
+        lan_ips = get_all_lan_ips()
+        lan_ip = lan_ips[0]
+        self._last_lan_ips = list(lan_ips)
         pairing_card = tk.LabelFrame(
             self.root,
             text=" PAIRING & CONNECTION ",
@@ -313,32 +333,18 @@ class QuickWindow:
         pair_row = tk.Frame(pairing_card, bg=COLOR_SURFACE_1)
         pair_row.pack(fill="x")
 
-        # QR Code Generation
-        try:
-            qr_payload = json.dumps({
-                "ip": lan_ip,
-                "port": self.server.port,
-                "pin": self.server.pairing_pin,
-                "psk": self.server.pairing_psk,
-                "device": self.server.device_name
-            })
-            qr = qrcode.QRCode(box_size=3, border=1)
-            qr.add_data(qr_payload)
-            qr.make(fit=True)
-            qr_img = qr.make_image(fill_color="#F0F6FC", back_color="#0E1116")
-            self.qr_photo = ImageTk.PhotoImage(qr_img)
-
-            qr_lbl = tk.Label(pair_row, image=self.qr_photo, bg=COLOR_SURFACE_0, bd=1, relief="solid")
-            qr_lbl.pack(side="left", padx=(0, 10))
-        except Exception as e:
-            pass
+        self.qr_lbl = tk.Label(pair_row, bg=COLOR_SURFACE_0, bd=1, relief="solid")
+        self.qr_lbl.pack(side="left", padx=(0, 10))
 
         info_col = tk.Frame(pair_row, bg=COLOR_SURFACE_1)
         info_col.pack(side="left", fill="both", expand=True)
 
-        tk.Label(info_col, text=f"Local IP:  {lan_ip}", font=FONT_MONO, bg=COLOR_SURFACE_1, fg=COLOR_TEXT_PRIMARY, anchor="w").pack(fill="x", pady=1)
+        self.local_ip_lbl = tk.Label(info_col, text="", font=FONT_MONO, bg=COLOR_SURFACE_1, fg=COLOR_TEXT_PRIMARY, anchor="w")
+        self.local_ip_lbl.pack(fill="x", pady=1)
         tk.Label(info_col, text=f"Port:      {self.server.port}", font=FONT_MONO, bg=COLOR_SURFACE_1, fg=COLOR_TEXT_SECONDARY, anchor="w").pack(fill="x", pady=1)
         tk.Label(info_col, text=f"PIN Code:  {self.server.pairing_pin}", font=("Consolas", 12, "bold"), bg=COLOR_SURFACE_1, fg=COLOR_ACCENT, anchor="w").pack(fill="x", pady=(2, 6))
+
+        self._refresh_pairing_qr(lan_ips)
 
         connect_remote_btn = tk.Button(
             info_col,
@@ -1581,5 +1587,45 @@ class QuickWindow:
                 self.last_offers_signature = ""
                 self.refresh_offers_ui()
 
+        self._net_check_counter = (self._net_check_counter + 1) % 3
+        if self._net_check_counter == 0:
+            try:
+                current_ips = get_all_lan_ips()
+                if current_ips != self._last_lan_ips:
+                    self._last_lan_ips = list(current_ips)
+                    self._refresh_pairing_qr(current_ips)
+                    if self.discovery and hasattr(self.discovery, "refresh_if_needed"):
+                        self.discovery.refresh_if_needed()
+            except Exception:
+                pass
+
         if self.running and self.root and self.root.winfo_exists():
             self.root.after(1000, self._on_timer_tick)
+
+    def _refresh_pairing_qr(self, lan_ips: List[str]) -> None:
+        """Regenerate pairing QR code and IP label when active LAN/hotspot interfaces change."""
+        primary_ip = lan_ips[0] if lan_ips else "127.0.0.1"
+        if self.local_ip_lbl and self.local_ip_lbl.winfo_exists():
+            extra = f" (+{len(lan_ips) - 1})" if len(lan_ips) > 1 else ""
+            self.local_ip_lbl.config(text=f"Local IP:  {primary_ip}{extra}")
+            if len(lan_ips) > 1:
+                ToolTip(self.local_ip_lbl, "All active IPs:\n" + "\n".join(lan_ips))
+
+        try:
+            qr_payload = json.dumps({
+                "ip": primary_ip,
+                "ips": lan_ips,
+                "port": self.server.port,
+                "pin": self.server.pairing_pin,
+                "psk": self.server.pairing_psk,
+                "device": self.server.device_name
+            })
+            qr = qrcode.QRCode(box_size=3, border=1)
+            qr.add_data(qr_payload)
+            qr.make(fit=True)
+            qr_img = qr.make_image(fill_color="#F0F6FC", back_color="#0E1116")
+            self.qr_photo = ImageTk.PhotoImage(qr_img)
+            if self.qr_lbl and self.qr_lbl.winfo_exists():
+                self.qr_lbl.config(image=self.qr_photo)
+        except Exception:
+            pass

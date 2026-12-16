@@ -1,6 +1,9 @@
-﻿package com.jiffboltp2p.client.data
+package com.jiffboltp2p.client.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,7 +47,38 @@ class JiffBoltP2PSocketClient(
         }
     }
 
-    suspend fun connect(targetHost: String = host, targetPort: Int = port, pin: String = ""): Boolean = withContext(Dispatchers.IO) {
+    suspend fun connectToAny(hosts: List<String>, targetPort: Int = port, pin: String = ""): String? = withContext(Dispatchers.IO) {
+        val cleanHosts = hosts.map { it.trim() }.filter { it.isNotEmpty() && it != "127.0.0.1" }.distinct()
+        if (cleanHosts.isEmpty()) return@withContext null
+        if (cleanHosts.size == 1) {
+            return@withContext if (connect(cleanHosts[0], targetPort, pin, 3500)) cleanHosts[0] else null
+        }
+
+        // Probe all candidate LAN/Hotspot IPs concurrently to find the reachable one immediately
+        val reachableIp = coroutineScope {
+            cleanHosts.map { candidate ->
+                async {
+                    try {
+                        Socket().use { probe ->
+                            probe.connect(InetSocketAddress(candidate, targetPort), 2200)
+                        }
+                        candidate
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }.awaitAll().firstOrNull { it != null }
+        } ?: cleanHosts.first()
+
+        if (connect(reachableIp, targetPort, pin, 3500)) reachableIp else null
+    }
+
+    suspend fun connect(
+        targetHost: String = host,
+        targetPort: Int = port,
+        pin: String = "",
+        connectTimeoutMs: Int = 3500
+    ): Boolean = withContext(Dispatchers.IO) {
         socketMutex.withLock {
             try {
                 close()
@@ -53,39 +87,40 @@ class JiffBoltP2PSocketClient(
                 val s = Socket().apply {
                     tcpNoDelay = true
                     keepAlive = true
-                    connect(InetSocketAddress(targetHost, targetPort), 5000)
+                    soTimeout = 5000
+                    connect(InetSocketAddress(targetHost, targetPort), connectTimeoutMs)
                 }
                 socket = s
 
                 // Perform Ephemeral X25519 Handshake
-                try {
-                    val out = s.getOutputStream()
-                    val inStream = s.getInputStream()
-                    val keyPair = CryptoManager.generateKeyPair()
-                    val rawPub = CryptoManager.publicKeyToRawBytes(keyPair.public)
+                val out = s.getOutputStream()
+                val inStream = s.getInputStream()
+                val keyPair = CryptoManager.generateKeyPair()
+                val rawPub = CryptoManager.publicKeyToRawBytes(keyPair.public)
 
-                    val meta = JSONObject().apply {
-                        put("client_name", android.os.Build.MODEL)
-                        put("pin", pin)
-                    }.toString().toByteArray(Charsets.UTF_8)
+                val meta = JSONObject().apply {
+                    put("client_name", android.os.Build.MODEL)
+                    put("pin", pin)
+                }.toString().toByteArray(Charsets.UTF_8)
 
-                    writeFrame(out, TYPE_HANDSHAKE, meta, rawPub)
+                writeFrame(out, TYPE_HANDSHAKE, meta, rawPub)
 
-                    val resp = readFrameHeader(inStream)
-                    if (resp.msgType == TYPE_HANDSHAKE_ACK) {
-                        val respMetaBytes = if (resp.metaLen > 0) readExactBytes(inStream, resp.metaLen) else ByteArray(0)
-                        val serverPubBytes = readExactBytes(inStream, resp.payloadLen.toInt())
-                        val sharedSecret = CryptoManager.computeSharedSecret(keyPair.private, serverPubBytes)
-                        sessionKey = CryptoManager.deriveSessionKey(sharedSecret, pin)
+                val resp = readFrameHeader(inStream)
+                if (resp.msgType == TYPE_HANDSHAKE_ACK) {
+                    val respMetaBytes = if (resp.metaLen > 0) readExactBytes(inStream, resp.metaLen) else ByteArray(0)
+                    val serverPubBytes = readExactBytes(inStream, resp.payloadLen.toInt())
+                    val sharedSecret = CryptoManager.computeSharedSecret(keyPair.private, serverPubBytes)
+                    sessionKey = CryptoManager.deriveSessionKey(sharedSecret, pin)
 
-                        if (respMetaBytes.isNotEmpty()) {
-                            val respJson = JSONObject(String(respMetaBytes, Charsets.UTF_8))
-                            peerDeviceName = respJson.optString("device", "Desktop Workstation")
-                        }
+                    if (respMetaBytes.isNotEmpty()) {
+                        val respJson = JSONObject(String(respMetaBytes, Charsets.UTF_8))
+                        peerDeviceName = respJson.optString("device", "Desktop Workstation")
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                } else {
+                    close()
+                    return@withContext false
                 }
+                s.soTimeout = 0
                 true
             } catch (e: Exception) {
                 close()
