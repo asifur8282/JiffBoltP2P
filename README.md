@@ -20,7 +20,9 @@
 
 ## 2. Key Features
 
-### 🖥️ Windows Desktop Daemon (v1.2.0)
+### 🖥️ Windows Desktop Daemon (v1.2.1)
+- **Single-Instance Execution & Loopback Wake:** Named Win32 mutex ensures only one daemon runs at a time; launching again wakes and restores the active Quick Window.
+- **Multi-Interface IP Detection & Live QR Refresh:** Enumerates all active Wi-Fi, Hotspot, and Ethernet IPv4 interfaces, embeds all candidate IPs in the pairing QR code, and auto-refreshes QR + mDNS when switching networks.
 - **Universal Input & Staging Area:** 
   - **Drag-and-Drop:** Drag multiple files directly from File Explorer into the quick window.
   - **Clipboard Image Pasting (`Ctrl+V`):** Take a screenshot or copy an image anywhere, press `Ctrl+V` in JiffBoltP2P to stage it immediately.
@@ -36,7 +38,9 @@
 - **Front & Back Camera Toggle:** One-tap camera flip button on the viewfinder overlay with live `FRONT CAM` / `BACK CAM` status badge to easily stream selfies or environment photos directly to PC.
 - **One-Tap "Open Downloads Folder":** Prominent quick-access button right below Session Shared History to immediately launch the Android system Downloads file explorer.
 - **System Share Sheet Integration:** Appears in the native Android **"Share"** menu (`ACTION_SEND` and `ACTION_SEND_MULTIPLE`) across any app (Gallery, WhatsApp, Files, Browser) to stream shared files or text directly to PC with a single tap.
-- **Immediate MediaStore Recents Discoverability:** Downloaded files are saved cleanly into the public `Download` directory and immediately indexed via Android `MediaScannerConnection`—instantly visible in WhatsApp, Instagram, Telegram, and Android Recents file pickers.
+- **Seamless Multi-IP QR Pairing:** CameraX + ML Kit QR scanner with tap-to-focus, automatic retry on failure, and concurrent multi-IP probing for multi-adapter laptops.
+- **Hotspot & Network-Change Resilient:** Filters out cellular (`rmnet*`) and VPN (`tun*`) interfaces so Mobile Data + Hotspot never masks your Wi-Fi/Hotspot IP, and automatically restarts NSD discovery when switching networks.
+- **Immediate MediaStore Recents Discoverability:** Downloaded files are saved cleanly into `Download/JiffBoltP2P` and immediately indexed via Android `MediaScannerConnection`—instantly visible in WhatsApp, Instagram, Telegram, and Android Recents file pickers.
 - **Live Camera Shutter Stream:** Viewfinder captures JPEG frames straight to volatile `ByteBuffer` and streams directly to PC with zero intermediate storage writes.
 - **Quick Clipboard Push:** Auto-detects copied text on app focus with a one-tap **"Push Clipboard to PC Now"** tile.
 - **Arbitrary File Streaming:** Send any image, video, document, or archive from the system file picker.
@@ -51,8 +55,9 @@ Pre-compiled standalone binaries are available in the [`release/`](release/) fol
 
 | Platform | Binary | Version | Notes |
 | :--- | :--- | :--- | :--- |
-| **Android** | `JiffBoltP2P-Android-v1.2.1.apk` | **v1.2.1** | Front/Back camera toggle, Open Downloads Folder button, Share Sheet & MediaStore Recents. |
-| **Windows 11** | `JiffBoltP2P-Windows-v1.2.0.exe` | **v1.2.0** | Standalone single-file executable with DPI awareness, tray icon, staging, and outgoing monitor. |
+| **Windows 11** | `JiffBoltP2P-Windows-v1.2.1.exe` | **v1.2.1** | Single-instance lock, multi-IP live QR/mDNS refresh, restored window/taskbar icon, and 520×740 HiDPI layout. |
+| **Android** | `JiffBoltP2P-Android-v1.2.1.apk` | **v1.2.1** | Multi-IP concurrent QR connect, hotspot-safe IP detection, NSD network watcher, Front/Back camera toggle, and Open Downloads Folder. |
+| **Windows 11 (v1.2.0)** | `JiffBoltP2P-Windows-v1.2.0.exe` | **v1.2.0** | Standalone single-file executable with DPI awareness, tray icon, staging, and outgoing monitor. |
 | **Android (v1.2.0)** | `JiffBoltP2P-Android-v1.2.0.apk` | **v1.2.0** | Initial rebrand release with Share Sheet & MediaStore. |
 | **Windows 11 (Legacy)** | `BoltP2P-Windows-v1.1.1.exe` | **v1.1.1** | Prior stable desktop release. |
 | **Android (Legacy)** | `BoltP2P-Android-v1.1.0.apk` | **v1.1.0** | Prior stable mobile release. |
@@ -221,9 +226,9 @@ To build the windowless, standalone `.exe`:
 - **System Share Sheet:** Tap "Share" on any photo, video, document, or text in any Android app (e.g. Gallery, Files, WhatsApp) and select **JiffBoltP2P** to instantly push it to your desktop.
 - **Instant Discoverability:** All files received on Android are stored in your primary `Download` folder and registered with Android's MediaStore, appearing immediately at the top of recent files when attaching media in WhatsApp, Instagram, or Telegram.
 - **Camera Direct Shutter:** Tap the shutter button in the center viewfinder. The camera captures the JPEG into a memory `ByteBuffer` and immediately streams it to your PC. A slim 2px progress bar on top tracks transmission.
-- **Quick Clipboard Push:** When you copy text anywhere on Android and open JiffBoltP2P, the clipboard snippet is automatically detected. Tap **"Push Clipboard to PC Now"** to instantly dispatch it to Windows.
-- **Arbitrary File Transfer:** Tap **"Stream File"** to pick any document, video, or archive and send it to your PC.
-- **PC Target:** The app automatically discovers your PC via mDNS (`_jiffboltp2p._tcp.local.`). You can also tap the status pill or **"PC Target"** tile to manually set the PC IP address and port.
+- **Quick Text & Clipboard Push:** Type directly or tap the paste icon in **"Send Text to Connected Device"** to push text snippets or clipboard content to your connected peer.
+- **Arbitrary File Transfer:** Tap **"Stream File"** to pick any document, video, or archive and send it to your peer.
+- **3-Tab Pairing Flow:** Connect via **Scan QR**, **Show My QR**, or **Enter IP / Code** (with 6-digit PIN verification), plus automatic mDNS discovery (`_jiffboltp2p._tcp.local.`).
 
 ---
 
@@ -231,8 +236,9 @@ To build the windowless, standalone `.exe`:
 
 | Issue | Cause | Solution |
 | :--- | :--- | :--- |
-| **"Connection refused" or red dot on phone** | Windows Firewall blocking port 58241 | Run in elevated PowerShell: `New-NetFirewallRule -DisplayName "JiffBoltP2P" -Direction Inbound -LocalPort 58241 -Protocol TCP -Action Allow` |
-| **mDNS Auto-Discovery fails** | Wi-Fi router AP Isolation enabled | Router blocks multicast between devices. Manually enter PC's IP address (from `ipconfig`) in JiffBoltP2P Mobile Target Settings. |
+| **"Connection refused" or fails on Public Wi-Fi / Hotspot** | Windows Firewall blocking `Public` network profile | Run in an **Administrator PowerShell** to allow all profiles (`profile=any`):<br>`netsh advfirewall firewall add rule name="JiffBoltP2P TCP 58241" dir=in action=allow protocol=TCP localport=58241 profile=any`<br>`netsh advfirewall firewall add rule name="JiffBoltP2P TCP 58242" dir=in action=allow protocol=TCP localport=58242 profile=any`<br>`netsh advfirewall firewall add rule name="JiffBoltP2P mDNS UDP 5353" dir=in action=allow protocol=UDP localport=5353 profile=any` |
+| **Fails on College / Enterprise / Hotel Wi-Fi** | Router AP / Client Isolation blocks device-to-device traffic | Turn on your phone's **Portable Hotspot** (even with mobile data OFF, or bridged from the college Wi-Fi) and connect your laptop to it, then scan the QR code. Transfers use **0 bytes of mobile data**. |
+| **mDNS Auto-Discovery fails** | Router drops multicast packets | Use **Scan QR** or **Enter IP / Code** directly instead of waiting for mDNS. |
 | **Toast notifications do not show** | Windows Focus Assist / Do Not Disturb | Check Windows 11 Settings > System > Notifications and ensure notifications are enabled for Python/Terminal. |
 | **ADB device unauthorized** | Phone screen locked or RSA key unaccepted | Unlock phone screen and tap "Always allow from this computer" on the USB Debugging prompt. |
 | **Transfer SHA-256 Mismatch** | Network packet loss or stream truncated | JiffBoltP2P automatically deletes corrupted partial writes on integrity failure. Retry transfer on stable Wi-Fi. |
